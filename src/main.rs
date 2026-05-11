@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 use gpui::{prelude::FluentBuilder as _, *};
