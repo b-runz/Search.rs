@@ -24,13 +24,56 @@ Filters can be combined:
 ext:rs name:main async await
 ```
 
+## Exclusions
+
+Prefix a token with `-` to exclude paths from results.
+
+| Pattern | Example | Effect |
+|---------|---------|--------|
+| `-dir/` | `-node_modules/` | Skip entire directory subtree |
+| `-file` | `-*.lock` | Skip matching filenames (glob supported) |
+| `-$bin` | `-$bin` | Skip binary files (detected by null byte) |
+
+Exclusions can be combined with any other filters:
+
+```
+ext:ts -node_modules/ -dist/ -*.min.js async
+```
+
+### Autosuggest
+
+While typing a `-` token, a chip bar appears with common gitignore-style suggestions. Navigate with:
+
+| Key | Action |
+|-----|--------|
+| `Tab` / `↓` | Move focus into the suggestion list |
+| `←` / `→` | Cycle through suggestions |
+| `Enter` | Confirm selection and return focus to search box |
+| `Space` | Confirm selection and start a new `-` token |
+| `Shift+Tab` / `↑` | Dismiss suggestions and remove the partial `-` token |
+| `Escape` | Dismiss suggestions |
+
+Already-used exclusions are filtered out of the list automatically.
+
+## Pause and resume
+
+While a search is running you can pause and resume traversal without losing results.
+
+| Method | Action |
+|--------|--------|
+| `Ctrl+Space` | Toggle pause / resume |
+| Pause button | Click the ▐▐ / ▶ icon left of the result count in the status bar |
+
+Pausing suspends the background directory walk; the result list keeps showing everything found so far. Pressing `Escape` stops the search entirely.
+
 ## Keyboard shortcuts
 
 | Key | Action |
 |-----|--------|
 | `Enter` | Run search |
 | `↑` / `↓` | Navigate results |
-| `Escape` | Close path editor → dismiss copy-path bar → hide results → quit |
+| `Ctrl+Space` | Pause / resume active search |
+| `Escape` | Stop search → close path editor → dismiss copy-path bar → hide results → quit |
 
 ## UI interactions
 
