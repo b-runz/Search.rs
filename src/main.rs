@@ -82,7 +82,7 @@ mod win32 {
     }
 }
 
-actions!(search_app, [EscapeSearch, NavUp, NavDown]);
+actions!(search_app, [EscapeSearch, NavUp, NavDown, TogglePause, SuggestNav, SuggestUp, SuggestDown, SuggestConfirm, SuggestSpace, SuggestCancel]);
 
 // ── Data ─────────────────────────────────────────────────────────────────────
 
@@ -98,6 +98,9 @@ struct QueryParts {
     ext: Option<String>,
     name_pattern: Option<String>,
     content_terms: Vec<String>,
+    exclude_dirs: Vec<String>,   // -pattern/ → matched against directory names
+    exclude_files: Vec<String>,  // -pattern  → matched against filenames
+    exclude_binary: bool,
 }
 
 impl QueryParts {
@@ -110,17 +113,68 @@ impl QueryParts {
 }
 
 fn parse_query(query: &str) -> QueryParts {
-    let mut parts = QueryParts { ext: None, name_pattern: None, content_terms: vec![] };
+    let mut parts = QueryParts {
+        ext: None, name_pattern: None, content_terms: vec![],
+        exclude_dirs: vec![], exclude_files: vec![], exclude_binary: false,
+    };
     for token in query.split_whitespace() {
         if let Some(ext) = token.strip_prefix("ext:") {
             parts.ext = Some(ext.trim_start_matches('.').to_lowercase());
         } else if let Some(pat) = token.strip_prefix("name:") {
             parts.name_pattern = Some(pat.to_string());
+        } else if token == "-$bin" {
+            parts.exclude_binary = true;
+        } else if let Some(excl) = token.strip_prefix('-') {
+            let excl = excl.trim_matches('"').trim_matches('\'');
+            if excl.ends_with('/') {
+                let dir = excl.trim_end_matches('/');
+                if !dir.is_empty() { parts.exclude_dirs.push(dir.to_lowercase()); }
+            } else if !excl.is_empty() {
+                parts.exclude_files.push(excl.to_lowercase());
+            }
         } else {
             parts.content_terms.push(token.to_lowercase());
         }
     }
     parts
+}
+
+const SUGGEST_EXCLUDES: &[&str] = &[
+    "-node_modules/", "-.git/",    "-dist/",       "-build/",
+    "-target/",       "-out/",     "-.next/",      "-.nuxt/",
+    "-__pycache__/",  "-vendor/",  "-coverage/",   "-.cache/",
+    "-tmp/",          "-obj/",     "-.idea/",      "-.vs/",
+    "-*.min.js",      "-*.map",    "-*.lock",       "-*.log",
+    "-$bin",
+];
+
+fn complete_suggest(current: &str, suggestion: &str) -> String {
+    let mut tokens: Vec<&str> = current.split_whitespace().collect();
+    if tokens.last().map(|t| t.starts_with('-')).unwrap_or(false) {
+        tokens.pop();
+    }
+    let mut result = tokens.join(" ");
+    if !result.is_empty() { result.push(' '); }
+    result.push_str(suggestion);
+    result.push(' ');
+    result
+}
+
+fn exclude_matches(pattern: &str, component: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        glob_match(pattern, component)
+    } else {
+        component.to_lowercase() == pattern
+    }
+}
+
+fn is_binary_file(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 512];
+    match std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)) {
+        Ok(n) => buf[..n].contains(&0u8),
+        Err(_) => false,
+    }
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -236,19 +290,31 @@ struct SearchApp {
     highlight_term: SharedString,
     selected_index: usize,
     results: Vec<SearchResult>,
+    found_count: usize,
+    pending_results: Vec<SearchResult>,
     searching: bool,
     search_generation: u64,
     search_cancel: Option<Arc<AtomicBool>>,
+    search_paused: bool,
+    search_pause_flag: Option<Arc<AtomicBool>>,
     progress_rendered: bool,
     progress_closing: bool,
     progress_epoch: u64,
     viewer_needs_update: bool,
+    suggestions: Vec<&'static str>,
+    show_suggestions: bool,
+    suggest_rendered: bool,
+    suggest_closing: bool,
+    suggest_epoch: u64,
+    suggestion_idx: Option<usize>,
+    suggestion_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SearchApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, dir: String) -> Self {
         let file_list_focus = cx.focus_handle();
+        let suggestion_focus = cx.focus_handle();
 
         let input_state = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type to search…")
@@ -264,11 +330,25 @@ impl SearchApp {
             cx.subscribe_in(&input_state, window, {
                 let input_state = input_state.clone();
                 move |this: &mut SearchApp, _, ev: &InputEvent, _window, cx| {
-                    if let InputEvent::PressEnter { .. } = ev {
-                        let query = input_state.read(cx).value().to_string();
-                        if !query.is_empty() {
-                            this.start_search(query, cx);
+                    match ev {
+                        InputEvent::PressEnter { .. } => {
+                            this.hide_suggestions();
+                            let query = input_state.read(cx).value().to_string();
+                            if !query.is_empty() {
+                                this.start_search(query, cx);
+                            }
                         }
+                        InputEvent::Change => {
+                            let value = input_state.read(cx).value().to_string();
+                            this.update_suggestions(&value, cx);
+                        }
+                        InputEvent::Focus => {
+                            if this.suggestion_idx.is_some() {
+                                this.suggestion_idx = None;
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }),
@@ -326,13 +406,24 @@ impl SearchApp {
             highlight_term: "".into(),
             selected_index: 0,
             results: vec![],
+            found_count: 0,
+            pending_results: Vec::new(),
             searching: false,
             search_generation: 0,
             search_cancel: None,
+            search_paused: false,
+            search_pause_flag: None,
             progress_rendered: false,
             progress_closing: false,
             progress_epoch: 0,
             viewer_needs_update: false,
+            suggestions: vec![],
+            show_suggestions: false,
+            suggest_rendered: false,
+            suggest_closing: false,
+            suggest_epoch: 0,
+            suggestion_idx: None,
+            suggestion_focus,
             _subscriptions: subs,
         }
     }
@@ -373,6 +464,13 @@ impl SearchApp {
         self.highlight_term = parts.highlight_term().into();
         self.query = query.clone().into();
         self.results.clear();
+        self.found_count = 0;
+        self.pending_results.clear();
+        self.search_paused = false;
+        self.show_suggestions = false;
+        self.suggest_rendered = false;
+        self.suggest_closing = false;
+        self.suggestion_idx = None;
         self.selected_index = 0;
 
         if parts.is_empty() {
@@ -403,6 +501,8 @@ impl SearchApp {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.search_cancel = Some(cancel_flag.clone());
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        self.search_pause_flag = Some(pause_flag.clone());
 
         let dir = self.dir.clone();
         let (tx, rx) = async_channel::unbounded::<SearchResult>();
@@ -414,12 +514,30 @@ impl SearchApp {
             for entry in walkdir::WalkDir::new(&dir)
                 .follow_links(false)
                 .into_iter()
+                .filter_entry(|e| {
+                    if e.file_type().is_dir() && e.depth() > 0 {
+                        let dir_name = e.file_name().to_string_lossy();
+                        !parts.exclude_dirs.iter().any(|excl| exclude_matches(excl, &dir_name))
+                    } else {
+                        true
+                    }
+                })
                 .filter_map(|e| e.ok())
                 .filter(|e| e.file_type().is_file())
             {
                 if cancel_flag.load(Ordering::Relaxed) { break; }
+                while pause_flag.load(Ordering::Relaxed) {
+                    if cancel_flag.load(Ordering::Relaxed) { return; }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
 
                 let name = entry.file_name().to_string_lossy().to_string();
+
+                if !parts.exclude_files.is_empty() {
+                    if parts.exclude_files.iter().any(|excl| exclude_matches(excl, &name)) {
+                        continue;
+                    }
+                }
 
                 if let Some(ref ext) = parts.ext {
                     let matches = if ext.contains('*') || ext.contains('?') {
@@ -433,6 +551,8 @@ impl SearchApp {
                 if let Some(ref pat) = parts.name_pattern {
                     if !name_matches(pat, &name) { continue; }
                 }
+
+                if parts.exclude_binary && is_binary_file(entry.path()) { continue; }
 
                 let path = entry.path().parent()
                     .map(|p| p.to_string_lossy().to_string())
@@ -463,31 +583,21 @@ impl SearchApp {
             // tx dropped → channel closes
         });
 
-        // Async receiver: drains channel and updates UI in batches
+        // Receiver: drains channel and updates ticker count immediately
         cx.spawn(async move |this: WeakEntity<SearchApp>, cx: &mut AsyncApp| {
             loop {
                 let first = match rx.recv().await {
                     Ok(r) => r,
                     Err(_) => break,
                 };
-
-                // Collect any immediately available results (up to 50)
                 let mut batch = vec![first];
                 while let Ok(r) = rx.try_recv() {
                     batch.push(r);
-                    if batch.len() >= 50 { break; }
                 }
-
                 let cont = this.update(cx, move |app: &mut SearchApp, cx| {
                     if app.search_generation == generation {
-                        let was_empty = app.results.is_empty();
-                        app.results.extend(batch);
-                        if was_empty {
-                            app.viewer_needs_update = true;
-                            app.results_rendered = true;
-                            app.is_closing = false;
-                            app.anim_epoch += 1;
-                        }
+                        app.found_count += batch.len();
+                        app.pending_results.extend(batch);
                         cx.notify();
                         true
                     } else {
@@ -497,9 +607,18 @@ impl SearchApp {
                 if !matches!(cont, Ok(true)) { break; }
             }
 
-            // Search finished (or cancelled)
+            // Search finished: flush any remaining pending results
             let _ = this.update(cx, |app: &mut SearchApp, cx| {
                 if app.search_generation == generation {
+                    let pending = std::mem::take(&mut app.pending_results);
+                    let was_empty = app.results.is_empty();
+                    app.results.extend(pending);
+                    if was_empty && !app.results.is_empty() {
+                        app.viewer_needs_update = true;
+                        app.results_rendered = true;
+                        app.is_closing = false;
+                        app.anim_epoch += 1;
+                    }
                     app.searching = false;
                     app.progress_closing = true;
                     app.progress_epoch += 1;
@@ -510,6 +629,33 @@ impl SearchApp {
                     cx.notify();
                 }
             });
+        }).detach();
+
+        // Flusher: moves pending results into the visible list every 100 ms
+        cx.spawn(async move |this: WeakEntity<SearchApp>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let keep_going = this.update(cx, |app: &mut SearchApp, cx| {
+                    if app.search_generation == generation && app.searching {
+                        if !app.pending_results.is_empty() {
+                            let pending = std::mem::take(&mut app.pending_results);
+                            let was_empty = app.results.is_empty();
+                            app.results.extend(pending);
+                            if was_empty {
+                                app.viewer_needs_update = true;
+                                app.results_rendered = true;
+                                app.is_closing = false;
+                                app.anim_epoch += 1;
+                            }
+                            cx.notify();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !matches!(keep_going, Ok(true)) { break; }
+            }
         }).detach();
 
         cx.notify();
@@ -554,13 +700,26 @@ impl SearchApp {
         cx.notify();
     }
 
-    fn on_escape(&mut self, _: &EscapeSearch, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_editing {
+    fn on_escape(&mut self, _: &EscapeSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_suggestions {
+            self.hide_suggestions();
+            self.input_state.update(cx, |state, cx| { state.focus(window, cx); });
+            cx.notify();
+        } else if self.path_editing {
             self.path_editing = false;
             cx.notify();
         } else if self.copy_path_rendered && !self.copy_path_closing {
             self.copy_path_closing = true;
             self.copy_path_epoch += 1;
+            cx.notify();
+        } else if self.searching {
+            if let Some(pause) = &self.search_pause_flag {
+                pause.store(false, Ordering::Relaxed);
+            }
+            if let Some(cancel) = &self.search_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.search_paused = false;
             cx.notify();
         } else if self.results_rendered && !self.is_closing {
             self.is_closing = true;
@@ -571,7 +730,29 @@ impl SearchApp {
         }
     }
 
+    fn on_suggest_cancel(&mut self, _: &SuggestCancel, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.input_state.read(cx).value().to_string();
+        let mut tokens: Vec<&str> = current.split_whitespace().collect();
+        if tokens.last().map(|t| t.starts_with('-')).unwrap_or(false) {
+            tokens.pop();
+        }
+        let new_val = if tokens.is_empty() {
+            String::new()
+        } else {
+            let mut s = tokens.join(" ");
+            s.push(' ');
+            s
+        };
+        self.input_state.update(cx, |state, cx| {
+            state.set_value(new_val, window, cx);
+            state.focus(window, cx);
+        });
+        self.hide_suggestions();
+        cx.notify();
+    }
+
     fn on_nav_up(&mut self, _: &NavUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_suggestions { return; }
         if self.results_rendered && !self.is_closing && self.selected_index > 0 {
             self.selected_index -= 1;
             window.focus(&self.file_list_focus, cx);
@@ -580,7 +761,141 @@ impl SearchApp {
         }
     }
 
+    fn hide_suggestions(&mut self) {
+        if self.show_suggestions {
+            self.show_suggestions = false;
+            self.suggest_closing = true;
+            self.suggest_epoch += 1;
+            self.suggestion_idx = None;
+            self.suggestions.clear();
+        }
+    }
+
+    fn update_suggestions(&mut self, value: &str, cx: &mut Context<Self>) {
+        let was_showing = self.show_suggestions;
+        let tokens: Vec<&str> = value.split_whitespace().collect();
+        let last = tokens.last().copied().unwrap_or("");
+        if last.starts_with('-') {
+            let used: std::collections::HashSet<String> = tokens[..tokens.len().saturating_sub(1)]
+                .iter()
+                .filter(|t| t.starts_with('-'))
+                .map(|t| t.to_lowercase())
+                .collect();
+            let typed = last[1..].to_lowercase();
+            self.suggestions = SUGGEST_EXCLUDES.iter()
+                .filter(|&&s| {
+                    s[1..].to_lowercase().starts_with(typed.as_str())
+                    && !used.contains(&s.to_lowercase())
+                })
+                .copied()
+                .collect();
+            self.show_suggestions = !self.suggestions.is_empty();
+        } else {
+            self.suggestions.clear();
+            self.show_suggestions = false;
+        }
+        match (was_showing, self.show_suggestions) {
+            (false, true) => {
+                self.suggest_rendered = true;
+                self.suggest_closing = false;
+                self.suggest_epoch += 1;
+            }
+            (true, false) => {
+                self.suggest_closing = true;
+                self.suggest_epoch += 1;
+                self.suggestion_idx = None;
+            }
+            _ => {}
+        }
+        if self.show_suggestions {
+            if let Some(idx) = self.suggestion_idx {
+                if idx >= self.suggestions.len() {
+                    self.suggestion_idx = Some(self.suggestions.len().saturating_sub(1));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_suggest_nav(&mut self, _: &SuggestNav, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_suggestions { return; }
+        match self.suggestion_idx {
+            None => {
+                self.suggestion_idx = Some(0);
+                window.focus(&self.suggestion_focus, cx);
+            }
+            Some(idx) => {
+                self.suggestion_idx = Some((idx + 1) % self.suggestions.len());
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_suggest_up(&mut self, _: &SuggestUp, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_suggestions { return; }
+        let len = self.suggestions.len();
+        if len == 0 { return; }
+        self.suggestion_idx = Some(match self.suggestion_idx {
+            None | Some(0) => len - 1,
+            Some(idx) => idx - 1,
+        });
+        cx.notify();
+    }
+
+    fn on_suggest_down(&mut self, _: &SuggestDown, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_suggestions { return; }
+        let len = self.suggestions.len();
+        if len == 0 { return; }
+        self.suggestion_idx = Some(match self.suggestion_idx {
+            None => 0,
+            Some(idx) => (idx + 1) % len,
+        });
+        cx.notify();
+    }
+
+    fn on_suggest_confirm(&mut self, _: &SuggestConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.suggestion_idx else { return };
+        let Some(&s) = self.suggestions.get(idx) else { return };
+        let current = self.input_state.read(cx).value().to_string();
+        let new_val = complete_suggest(&current, s);
+        self.input_state.update(cx, |state, cx| {
+            state.set_value(new_val, window, cx);
+            state.focus(window, cx);
+        });
+        self.hide_suggestions();
+        cx.notify();
+    }
+
+    fn on_suggest_space(&mut self, _: &SuggestSpace, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_idx) = self.suggestion_idx else { return };
+        let Some(&s) = self.suggestions.get(old_idx) else { return };
+        let current = self.input_state.read(cx).value().to_string();
+        let mut new_val = complete_suggest(&current, s);
+        new_val.push('-');
+        let value_for_suggest = new_val.clone();
+        self.input_state.update(cx, |state, cx| {
+            state.set_value(new_val, window, cx);
+        });
+        self.update_suggestions(&value_for_suggest, cx);
+        if self.show_suggestions {
+            let new_len = self.suggestions.len();
+            self.suggestion_idx = Some(old_idx % new_len);
+            window.focus(&self.suggestion_focus, cx);
+        }
+    }
+
+    fn on_toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+        if self.searching {
+            self.search_paused = !self.search_paused;
+            if let Some(flag) = &self.search_pause_flag {
+                flag.store(self.search_paused, Ordering::Relaxed);
+            }
+            cx.notify();
+        }
+    }
+
     fn on_nav_down(&mut self, _: &NavDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_suggestions { return; }
         if self.results_rendered && !self.is_closing
             && self.selected_index + 1 < self.results.len()
         {
@@ -637,8 +952,15 @@ impl Render for SearchApp {
         let progress_rendered  = self.progress_rendered;
         let progress_closing   = self.progress_closing;
         let progress_epoch     = self.progress_epoch;
-        let result_count       = self.results.len();
+        let found_count        = self.found_count;
         let searching          = self.searching;
+        let search_paused      = self.search_paused;
+        let suggestions        = self.suggestions.clone();
+        let suggest_rendered   = self.suggest_rendered;
+        let suggest_closing    = self.suggest_closing;
+        let suggest_epoch      = self.suggest_epoch;
+        let suggestion_idx     = self.suggestion_idx;
+        let suggestion_focus   = self.suggestion_focus.clone();
         let copy_path_value: String = self.copy_path_state.read(cx).value().to_string();
         let copy_confirmed           = self.copy_confirmed;
         let copy_confirm_epoch       = self.copy_confirm_epoch;
@@ -791,6 +1113,13 @@ impl Render for SearchApp {
             .on_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_nav_up))
             .on_action(cx.listener(Self::on_nav_down))
+            .on_action(cx.listener(Self::on_toggle_pause))
+            .on_action(cx.listener(Self::on_suggest_nav))
+            .on_action(cx.listener(Self::on_suggest_up))
+            .on_action(cx.listener(Self::on_suggest_down))
+            .on_action(cx.listener(Self::on_suggest_confirm))
+            .on_action(cx.listener(Self::on_suggest_space))
+            .on_action(cx.listener(Self::on_suggest_cancel))
             .size_full()
             .bg(hsla(0., 0., 0., 0.))
             .flex()
@@ -866,6 +1195,67 @@ impl Render for SearchApp {
                                     .child(Input::new(&input_state)),
                             ),
                     )
+                    // ── Autosuggest chips ─────────────────────────────────────
+                    .when(suggest_rendered, |card| {
+                        let list_focused = suggestion_idx.is_some();
+                        card.child(
+                            h_flex()
+                                .track_focus(&suggestion_focus)
+                                .key_context("SuggestList")
+                                .overflow_hidden()
+                                .px_3()
+                                .py(px(5.))
+                                .gap_1()
+                                .flex_wrap()
+                                .bg(rgb(HEADER_BG))
+                                .border_b_1()
+                                .when(list_focused, |el| el.border_2().border_color(rgb(ACCENT)))
+                                .when(!list_focused, |el| el.border_1().border_color(rgb(BORDER)))
+                                .children(suggestions.into_iter().enumerate().map(|(i, s)| {
+                                    let highlighted = suggestion_idx == Some(i);
+                                    div()
+                                        .id(ElementId::Name(s.into()))
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .border_1()
+                                        .when(highlighted, |el| {
+                                            el.text_color(rgb(SEG_LAST))
+                                              .bg(rgb(SEG_HOVER))
+                                              .border_color(rgb(ACCENT))
+                                        })
+                                        .when(!highlighted, |el| {
+                                            el.text_color(rgb(SEG_FG))
+                                              .border_color(rgb(BORDER))
+                                              .hover(|e| e.bg(rgb(SEG_HOVER)).text_color(rgb(SEG_LAST)).border_color(rgb(ACCENT)))
+                                        })
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, window, cx| {
+                                            let current = this.input_state.read(cx).value().to_string();
+                                            let new_val = complete_suggest(&current, s);
+                                            this.input_state.update(cx, |state, cx| {
+                                                state.set_value(new_val, window, cx);
+                                                state.focus(window, cx);
+                                            });
+                                            this.hide_suggestions();
+                                            cx.notify();
+                                        }))
+                                        .child(s)
+                                }))
+                                .with_animation(
+                                    ElementId::NamedInteger("suggest-bar".into(), suggest_epoch),
+                                    Animation::new(Duration::from_millis(150))
+                                        .with_easing(move |t| {
+                                            if suggest_closing { t * t } else { 1.0 - (1.0 - t).powi(2) }
+                                        }),
+                                    move |el, delta| {
+                                        let t = if suggest_closing { 1.0 - delta } else { delta };
+                                        el.h(px(36. * t)).opacity(t)
+                                    },
+                                )
+                        )
+                    })
                     // ── Animated results body ─────────────────────────────────
                     .when(results_rendered, |card| {
                         card.child(
@@ -907,12 +1297,15 @@ impl Render for SearchApp {
                     // ── Progress bar: folds in while searching ────────────────
                     .when(progress_rendered, |card| {
                         const PROG_H: f32 = 26.;
-                        let label: SharedString = if searching {
-                            format!("Searching…  {} result{}", result_count,
-                                if result_count == 1 { "" } else { "s" }).into()
+                        let label: SharedString = if !searching {
+                            format!("{} result{} found", found_count,
+                                if found_count == 1 { "" } else { "s" }).into()
+                        } else if search_paused {
+                            format!("Paused  {} result{}", found_count,
+                                if found_count == 1 { "" } else { "s" }).into()
                         } else {
-                            format!("{} result{} found", result_count,
-                                if result_count == 1 { "" } else { "s" }).into()
+                            format!("Searching…  {} result{}", found_count,
+                                if found_count == 1 { "" } else { "s" }).into()
                         };
                         card.child(
                             h_flex()
@@ -923,6 +1316,43 @@ impl Render for SearchApp {
                                 .bg(rgb(0x0d0b1e))
                                 .border_t_1()
                                 .border_color(rgb(BORDER))
+                                .when(searching, |bar| {
+                                    bar.child(
+                                        div()
+                                            .id("pause-btn")
+                                            .size(px(18.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(3.))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(|s| s.bg(rgb(SEG_HOVER)))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _window, cx| {
+                                                if this.searching {
+                                                    this.search_paused = !this.search_paused;
+                                                    if let Some(flag) = &this.search_pause_flag {
+                                                        flag.store(this.search_paused, Ordering::Relaxed);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .when(search_paused, |el| {
+                                                el.text_size(px(9.))
+                                                  .text_color(rgb(ACCENT))
+                                                  .child("▶")
+                                            })
+                                            .when(!search_paused, |el| {
+                                                el.child(
+                                                    h_flex()
+                                                        .gap(px(2.))
+                                                        .items_center()
+                                                        .child(div().w(px(2.)).h(px(9.)).rounded_sm().bg(rgb(ACCENT)))
+                                                        .child(div().w(px(2.)).h(px(9.)).rounded_sm().bg(rgb(ACCENT)))
+                                                )
+                                            }),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
@@ -1084,6 +1514,15 @@ fn main() {
             KeyBinding::new("escape", EscapeSearch, None),
             KeyBinding::new("up", NavUp, Some("SearchApp")),
             KeyBinding::new("down", NavDown, Some("SearchApp")),
+            KeyBinding::new("ctrl-space", TogglePause, None),
+            KeyBinding::new("tab", SuggestNav, Some("SearchApp")),
+            KeyBinding::new("down", SuggestNav, Some("SearchApp")),
+            KeyBinding::new("left", SuggestUp, Some("SuggestList")),
+            KeyBinding::new("right", SuggestDown, Some("SuggestList")),
+            KeyBinding::new("enter", SuggestConfirm, Some("SuggestList")),
+            KeyBinding::new("space", SuggestSpace, Some("SuggestList")),
+            KeyBinding::new("shift-tab", SuggestCancel, Some("SearchApp")),
+            KeyBinding::new("up", SuggestCancel, Some("SuggestList")),
         ]);
 
         cx.open_window(
