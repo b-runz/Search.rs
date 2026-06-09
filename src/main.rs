@@ -980,12 +980,18 @@ impl Render for SearchApp {
                     p.push(&r.name);
                     p.to_string_lossy().into_owned()
                 };
+                let explore_path = full_path.clone();
 
                 let ext = r.name.rsplit('.').next().unwrap_or("").to_uppercase();
                 let icon_label: SharedString = ext.chars().take(4).collect::<String>().into();
 
+                // Unique group name per row for group_hover tracking.
+                let group_name: SharedString = format!("row-{i}").into();
+                let group_name2 = group_name.clone();
+
                 div()
                     .w_full()
+                    .group(group_name)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, window, cx| {
                         this.selected_index = i;
                         window.focus(&this.file_list_focus, cx);
@@ -1031,17 +1037,75 @@ impl Render for SearchApp {
                                             .child(r.name.clone()),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .truncate()
-                                            .cursor(CursorStyle::PointingHand)
-                                            .hover(|s| s.text_color(rgb(TEXT_HINT)))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, window, cx| {
-                                                cx.stop_propagation();
-                                                this.show_copy_path(full_path.clone(), window, cx);
-                                            }))
-                                            .child(rel_path),
+                                        h_flex()
+                                            .overflow_hidden()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .truncate()
+                                                    .flex_1()
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .hover(|s| s.text_color(rgb(TEXT_HINT)))
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.show_copy_path(full_path.clone(), window, cx);
+                                                    }))
+                                                    .child(rel_path),
+                                            )
+                                            .child(
+                                                // Icon is always in the layout tree (opacity 0).
+                                                // group_hover makes it visible when the outer row is
+                                                // hovered, with no layout shift that would cause flicker.
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .size(px(16.))
+                                                    .opacity(0.)
+                                                    .group_hover(group_name2, |s| s.opacity(1.))
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = std::process::Command::new("explorer.exe")
+                                                            .arg(format!("/select,{}", explore_path))
+                                                            .spawn();
+                                                    }))
+                                                    .child(
+                                                        canvas(
+                                                            |_, _, _| {},
+                                                            |bounds, _, window, _| {
+                                                                let ox = bounds.origin.x;
+                                                                let oy = bounds.origin.y;
+                                                                let w  = bounds.size.width.as_f32();
+                                                                let s  = |v: f32| px(v * w / 16.0);
+                                                                let x  = |v: f32| ox + s(v);
+                                                                let y  = |v: f32| oy + s(v);
+                                                                // Folder body (filled)
+                                                                let mut fill = PathBuilder::fill();
+                                                                fill.add_polygon(&[
+                                                                    point(x(1.5), y(14.0)),
+                                                                    point(x(14.5), y(14.0)),
+                                                                    point(x(14.5), y(5.5)),
+                                                                    point(x(8.5),  y(5.5)),
+                                                                    point(x(7.0),  y(3.0)),
+                                                                    point(x(1.5),  y(3.0)),
+                                                                ], true);
+                                                                if let Ok(built) = fill.build() {
+                                                                    window.paint_path(built, rgb(TEXT_HINT));
+                                                                }
+                                                                // Tab crease line
+                                                                let mut crease = PathBuilder::stroke(s(0.9));
+                                                                crease.move_to(point(x(1.5), y(5.5)));
+                                                                crease.line_to(point(x(8.5), y(5.5)));
+                                                                if let Ok(built) = crease.build() {
+                                                                    window.paint_path(built, rgb(CARD_BG));
+                                                                }
+                                                            },
+                                                        )
+                                                        .size_full()
+                                                    )
+                                            ),
                                     ),
                             ),
                     )
