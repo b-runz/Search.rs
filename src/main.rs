@@ -1166,31 +1166,71 @@ impl Render for SearchApp {
                                                     .overflow_hidden()
                                                     .child(path_bar),
                                             )
-                                            .child({
-                                                const DOT: u32 = 0x5b4d8a;
-                                                let dot = || div().size(px(3.5)).rounded_full().bg(rgb(DOT));
-                                                let row = || h_flex().gap(px(3.5)).child(dot()).child(dot()).child(dot());
-                                                div()
+                                            .child(
+                                                h_flex()
                                                     .flex_shrink_0()
-                                                    .px(px(4.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor(CursorStyle::PointingHand)
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|_, _, window, _| {
-                                                            #[cfg(windows)]
-                                                            win32::start_drag(window);
-                                                        }),
-                                                    )
+                                                    .gap(px(1.))
+                                                    .child({
+                                                        const DOT: u32 = 0x5b4d8a;
+                                                        let dot = || div().size(px(3.5)).rounded_full().bg(rgb(DOT));
+                                                        let row = || h_flex().gap(px(3.5)).child(dot()).child(dot()).child(dot());
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .size(px(26.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|_, _, window, _| {
+                                                                    #[cfg(windows)]
+                                                                    win32::start_drag(window);
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                v_flex()
+                                                                    .gap(px(3.5))
+                                                                    .child(row())
+                                                                    .child(row())
+                                                                    .child(row()),
+                                                            )
+                                                    })
                                                     .child(
-                                                        v_flex()
-                                                            .gap(px(3.5))
-                                                            .child(row())
-                                                            .child(row())
-                                                            .child(row()),
-                                                    )
-                                            }),
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .size(px(26.))
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .hover(|s| s.bg(rgb(SEG_HOVER)))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|_, _, _, cx| {
+                                                                    cx.quit();
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                canvas(
+                                                                    |_, _, _| {},
+                                                                    |bounds, _, window, _| {
+                                                                        let inset = px(7.);
+                                                                        let x0 = bounds.origin.x + inset;
+                                                                        let y0 = bounds.origin.y + inset;
+                                                                        let x1 = bounds.origin.x + bounds.size.width - inset;
+                                                                        let y1 = bounds.origin.y + bounds.size.height - inset;
+                                                                        let mut path = PathBuilder::stroke(px(2.));
+                                                                        path.move_to(point(x0, y0));
+                                                                        path.line_to(point(x1, y1));
+                                                                        path.move_to(point(x1, y0));
+                                                                        path.line_to(point(x0, y1));
+                                                                        if let Ok(built) = path.build() {
+                                                                            window.paint_path(built, rgb(0x5b4d8a));
+                                                                        }
+                                                                    },
+                                                                )
+                                                                .size_full(),
+                                                            ),
+                                                    ),
+                                            ),
                                     )
                                     .child(Input::new(&input_state)),
                             ),
